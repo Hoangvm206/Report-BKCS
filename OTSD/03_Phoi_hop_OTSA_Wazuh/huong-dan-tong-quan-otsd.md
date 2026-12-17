@@ -14,6 +14,7 @@ Cập nhật ngày 16/12/2026. Tài liệu này viết cho người chưa biết
 10. Các API
 11. Lệnh chạy và kiểm tra hay dùng
 12. Câu hỏi thầy có thể hỏi và cách trả lời
+13. KCSM/NKCSM so với bài báo, S1–S6 và D1–D6: đánh giá và cải tiến
 
 ---
 
@@ -120,17 +121,42 @@ File `attack_chain_detectors.ts` xem thêm log tường lửa (`pf`) trong wazuh
 - **D5:** lệnh ghi Modbus ngoài conduit
 - **D6:** đi xuyên vùng ngoài conduit
 
+Nếu Suricata **đã báo** cùng một đợt quét (luật có kỹ thuật quét như T0846, ví dụ luật 9100008), D1/D2/D4 không sinh thêm sự kiện trùng. Thay vào đó, alert của Suricata được đánh dấu "đã xác nhận chéo" (`corroboratedBy`). Chi tiết và các cải tiến khác ở mục 13.3.
+
+### Bước 5b: gán hướng mạng cho từng sự kiện
+File `network_direction.ts` xét nguồn và đích của mỗi sự kiện rồi gán một trong các **hướng**:
+
+| Hướng | Nghĩa | Ví dụ |
+|---|---|---|
+| `inbound` | từ ngoài nhà máy vào | IP Internet → HMI |
+| `outbound` | từ trong nhà máy ra ngoài | HMI → máy chủ lạ trên Internet |
+| `internal` | giữa hai máy cùng một vùng | HMI → HMI khác cùng vùng |
+| `cross-zone` | giữa hai vùng nội bộ khác nhau | vùng HMI → vùng PLC |
+| `external` | cả hai máy đều ở ngoài | ít gặp |
+| `local` | trên một máy (log của chính máy đó) | log SSH, syscheck của Wazuh |
+| `unknown` | thiếu IP | |
+
+"Trong nhà máy" gồm các vùng khai trong `config.json` cộng các dải IP riêng (10.x, 172.16–31.x, 192.168.x…). Có thể chỉnh bằng `internalCidrs` / `externalCidrs`. Bước 7 dùng hướng này để kiểm tra bước chuyển.
+
 ### Bước 6: ghép thành chuỗi (correlate)
 File `attack_chain_correlator.ts` gom các sự kiện thành **chuỗi**. Hai sự kiện vào cùng chuỗi nếu chúng dính nhau về máy (đích của bước trước là nguồn của bước sau, ví dụ máy bị chiếm thành bàn đạp) và cách nhau không quá `gapWindowMin = 30` phút (cấu hình trong `config.json`).
 
-File `attack_chain_scorer.ts` chấm **điểm rủi ro** cho chuỗi.
+Khi ghép, correlator còn **chỉnh giai đoạn S theo ngữ cảnh**: một sự kiện trinh sát/khám phá (S1) mà xuất phát **từ máy chuỗi đã chiếm** (máy bàn đạp) thì đó là khám phá nội bộ, nên được đổi thành **S4** (đánh dấu `stageSource: context`, vẫn giữ `originalStage: S1`). Giai đoạn đã ghim tay trong `stage_map.json` thì không bị đổi.
+
+File `attack_chain_scorer.ts` chấm **điểm rủi ro** cho chuỗi. Có thêm điểm thưởng nhỏ `multi_sensor` (+1) khi một hoạt động được cả Suricata/Wazuh lẫn D1–D6 cùng thấy.
 
 ### Bước 7: chạy máy trạng thái KCSM
 File `kill_chain_state_machine.ts` đi qua từng sự kiện của chuỗi theo thời gian:
 1. Lấy **technique**, tra catalog MITRE để ra **tactic**. Ví dụ T0836 → `impair-process-control`.
 2. Tra bảng trong `kcsm_map.json` để ra **bước chuyển**. Có 2 bảng: `preFoothold` (trước khi chiếm được máy nào) và `postFoothold` (sau khi đã chiếm). Ví dụ `impair-process-control` → bước **4.3 "Target Manipulation"**.
 3. Bước chuyển đó đưa kẻ tấn công sang trạng thái mới, ví dụ **GO (Goal)**.
-4. Nếu đích nằm ở **vùng mạng khác** với bước trước thì chèn thêm bước **3.1 Pivot** (nhảy vùng).
+4. Nếu đích nằm ở **vùng mạng khác** với bước trước thì chèn thêm bước **3.1 Pivot** (nhảy vùng). Đích ở **ngoài nhà máy** (gửi dữ liệu hay C&C ra Internet) thì **không** tính là pivot, vì Internet không phải một vùng của nhà máy bị chiếm.
+5. **Kiểm tra hướng mạng** (mới, theo Bảng 1 của bài báo). Bảng `directionRules` trong `kcsm_map.json` quy định mỗi bước chuyển chỉ hợp lệ với một số hướng. Ví dụ 4.4 Exfiltration phải là `outbound`. Nếu tactic gợi ý một bước chuyển sai hướng:
+   - nếu sự kiện còn tactic khác khớp hướng thì dùng tactic đó;
+   - nếu không thì đổi sang bước chuyển **dự phòng** (ví dụ 4.4 chỉ đi trong nội bộ → 4.1 Collection), đánh dấu `adjusted`;
+   - nếu không có dự phòng thì giữ nguyên và đánh dấu `mismatch` để người phân tích xem lại luật.
+
+   Trên Timeline, bước bị đổi có huy hiệu xanh "Direction: 4.4 → 4.1", bước cần xem lại có huy hiệu đỏ "Check direction". Rê chuột vào để xem giải thích.
 
 Kết quả là **đường đi** của chuỗi lab: `1.1 → 2.1 → 2.3 → 2.4 → 2.6 → 2.8 → 3.2 → 4.1 → 4.3`, trạng thái cuối GO.
 
@@ -157,7 +183,7 @@ Thầy muốn chứng minh một điều: **dù HMI không có agent, chỉ nhì
 
 ### Vòng 2: "Thêm MITRE vào chính luật, chạy lại"
 1. Từ những gì sót ở vòng 1, viết thêm luật và **gắn mã MITRE vào luật** bằng từ khoá `metadata`. File đã soạn sẵn: `caldera-ot-spike/step3a-otsa-kit/opnsense/otsa-ot-round2.rules`.
-2. Nạp luật vòng 2 lên OPNsense (thay IP thật trước, xem mục 7).
+2. Khai IP trong `ot-assets.env`, chạy `./render_rules.sh round2`, rồi nạp lên OPNsense bằng `install_on_opnsense.sh` (xem mục 7).
 3. Cho Caldera chạy **lại đúng kịch bản cũ**.
 4. Lúc này log Suricata **tự mang mã MITRE**: `alert.metadata.mitre_technique_id`. otsd-graph đọc trường đó để vẽ sơ đồ. Kể cả luật mới (SID chưa từng khai báo) cũng tự lên sơ đồ.
 5. So sánh với vòng 1 (xem mục 6.3).
@@ -175,9 +201,14 @@ Thầy muốn chứng minh một điều: **dù HMI không có agent, chỉ nhì
 | 9100007 | Modbus ghi nhiều coil (FC15) | T0831 | Impact |
 | 9100008 *(mới)* | Máy tấn công dò cổng PLC/HMI | T0846 Remote System Discovery | Discovery |
 | 9100009 *(mới)* | Dò mật khẩu SSH vào HMI | T1110 Brute Force | Credential Access |
-| 9100010 *(mới)* | Có phiên SSH vào HMI | T0886 Remote Services | Lateral Movement |
-| 9100011 *(mới)* | Agent Caldera trên HMI gọi về server (`POST /beacon`) | T0869 Standard Application Layer Protocol | Command and Control |
-| 9100012 *(mới)* | Lệnh ghi Modbus tới PLC từ máy **không phải HMI** | T0836 | Impair Process Control |
+| 9100010 *(mới)* | Có phiên SSH vào HMI từ máy **không phải** trạm kỹ thuật | T0886 Remote Services | Lateral Movement |
+| 9100011 *(mới)* | HMI gọi HTTP tới máy **ngoài danh sách được phép** (dấu hiệu C2; agent Caldera gọi về laptop sẽ dính luật này) | T0869 Standard Application Layer Protocol | Command and Control |
+| 9100012 *(mới)* | Lệnh ghi Modbus tới PLC từ máy **không phải HMI/trạm kỹ thuật** (vi phạm conduit, mức cao) | T0836 | Impair Process Control |
+
+Ngoài ra, ở bản vòng 2:
+- Lệnh ghi 9100002/4/6/7 chỉ áp dụng cho nguồn **được phép** (HMI, trạm kỹ thuật). Nguồn lạ thì rơi vào 9100012, nên một lệnh không bị báo hai lần.
+- Mọi luật Modbus có `threshold` (tối đa 1 cảnh báo cho mỗi cặp máy trong 1–5 phút). Lý do: HMI đọc/ghi PLC liên tục khi vận hành bình thường, không giới hạn thì Wazuh bị ngập.
+- Luật không chứa IP hay tên Caldera nên dùng được cho nhà máy thật.
 
 Mã kỹ thuật được chọn **theo ý nghĩa hành vi** trong ATT&CK for ICS, không chép từ Caldera. Nhờ vậy việc so sánh mới công bằng: một bên là "Caldera nói tôi làm kỹ thuật X", một bên là "mạng nhìn thấy kỹ thuật Y".
 
@@ -201,18 +232,29 @@ Wazuh giữ nguyên thành `data.alert.metadata.mitre_technique_id`.
 
 File: `server/services/attack_chain_normalizer.ts`, các hàm `suricataMitreMetadata()` và `normalizeAlertDoc()`.
 
-Một alert lấy kỹ thuật MITRE từ **3 nguồn** rồi gộp lại:
-1. **`stage_map.json`:** nếu SID/rule đã khai báo thì lấy stage và kỹ thuật ở đó. Nguồn này **được ưu tiên** khi quyết định stage.
-2. **`metadata` của luật Suricata (mới):** mã kỹ thuật được **gộp thêm**. Nếu SID chưa có trong stage_map thì stage được suy từ tactic trong metadata. Nếu luật không ghi tactic thì tactic được tra trong catalog MITRE (`server/config/mitre/`).
-3. **`rule.mitre.id` của Wazuh:** các luật Wazuh có sẵn như SSH, PAM, syscheck đã kèm mã MITRE.
+Backend tách bạch **hai câu hỏi**: kỹ thuật MITRE lấy từ đâu, và stage lấy từ đâu.
 
-Mã bắt đầu bằng `T08` được xếp vào `icsTechniques`; còn lại vào `techniques`.
+**a) Kỹ thuật MITRE** (hàm `resolveMitre`). Thứ tự ưu tiên:
+1. `stage_map.json` có ghi `"overrideMitre": true` cho SID/rule đó: nhà máy **chủ động ghi đè**, nên chỉ dùng kỹ thuật trong `stage_map.json`.
+2. Luật Suricata có `metadata: mitre_technique_id …`: dùng **mã trong luật**. Kỹ thuật khai báo trong `stage_map.json` bị **bỏ qua** để không trộn hai nguồn. Đây là trường hợp của **vòng 2**.
+3. Luật không có metadata: dùng kỹ thuật trong `stage_map.json`. Đây là trường hợp của **vòng 1** và của các bộ luật cũ.
 
-Hệ quả:
-- **Luật mới có metadata:** tự lên sơ đồ, không cần sửa code hay `stage_map.json`.
-- **Luật không có metadata, SID cũng không có trong stage_map:** bị bỏ qua, coi như nhiễu.
+Trong trường hợp 2 và 3 còn gộp thêm `rule.mitre.id` của luật Wazuh, như SSH, PAM, syscheck.
 
-> **Muốn vòng 2 thật "sạch"**, tức chứng minh mã MITRE đến **hoàn toàn từ luật**, có thể xoá 7 SID 9100001–9100007 khỏi mục `suricataSids` trong `server/config/stage_map.json` trước khi chạy vòng 2. Khi đó stage và kỹ thuật chỉ còn đến từ metadata. Nếu giữ nguyên thì kết quả vẫn đúng, chỉ là có 2 nguồn trùng nhau.
+Mỗi sự kiện mang trường **`mitreSource`** cho biết mã MITRE đến từ đâu: `rule-metadata`, `stage-map`, `wazuh-rule` hay `none`. Trên bảng Timeline, rê chuột vào cột Technique sẽ thấy nguồn. Kỹ thuật lấy từ luật Suricata có thêm dấu **●**. Nhờ vậy khi trình bày vòng 2 có thể chỉ ra ngay: "mã này đến từ chính luật".
+
+**b) Stage S1–S6.** Stage là khái niệm riêng của OTSD, dùng để chấm điểm và ghép chuỗi, không phải của MITRE. Thứ tự lấy:
+1. Nếu SID/rule có trong `stage_map.json` thì lấy stage ở đó (đã tinh chỉnh theo nhà máy).
+2. Nếu không, suy từ tactic: tactic ghi trong luật (`mitre_tactic_name` hoặc `mitre_tactic_id` như TA0106), không có thì tra catalog MITRE theo mã kỹ thuật.
+
+Tên tactic viết kiểu nào cũng được nhận: `Impair_Process_Control`, `impair-process-control`, `impact-ics`…
+
+**Vì sao KHÔNG xoá `stage_map.json`:**
+- File này còn chứa 23 luật Wazuh, bảng đổi tactic ra stage, và bộ lọc nhiễu.
+- Nếu chỉ xoá 7 SID Modbus thì luật vòng 1 (không có metadata) sẽ mất hết, không còn gì để so sánh.
+- Với thứ tự ưu tiên ở trên, giữ nguyên 7 SID cũng không làm "bẩn" vòng 2, vì kỹ thuật vòng 2 lấy từ luật.
+
+**Luật bị bỏ qua không còn im lặng.** Alert Suricata có SID không nằm trong `stage_map.json` và luật không gắn MITRE thì vẫn bị bỏ (không biết thuộc giai đoạn nào). Nhưng màn hình Chuỗi tấn công sẽ hiện **cảnh báo vàng** liệt kê các SID đó để người vận hành bổ sung (API trả trong `meta.unmappedSuricata`). Chạy thử trên dữ liệu thật, cảnh báo này đã phát hiện SID 9900001 "OTSD demo - Modbus" (9 alert) đang bị bỏ.
 
 ### 6.3 So sánh thế nào
 
@@ -246,29 +288,38 @@ Ví dụ: muốn báo động khi có ai gửi lệnh Modbus **FC8 (Diagnostics)
 2. **Chọn mã MITRE theo ý nghĩa.** Vào trang ATT&CK for ICS và tìm kỹ thuật mô tả đúng hành vi. FC8 có thể làm PLC khởi động lại bộ đếm hoặc chuyển sang chế độ chỉ nghe, nên gần với **T0814 Denial of Service** (tactic *Inhibit Response Function*).
 3. **Viết luật** theo đúng khuôn:
    ```
-   alert modbus any any -> $PLC_HOST 502 (msg:"OTSD-OT Modbus Diagnostics (FC 8)"; flow:to_server,established; modbus: function 8; classtype:attempted-dos; metadata: mitre_technique_id T0814, mitre_tactic_name Inhibit_Response_Function; sid:9100013; rev:1;)
+   alert modbus any any -> $OT_PLC 502 (msg:"OTSD-OT Modbus Diagnostics (FC 8)"; flow:to_server,established; modbus: function 8; threshold: type limit, track by_both, count 1, seconds 60; classtype:attempted-dos; metadata: mitre_technique_id T0814, mitre_tactic_id TA0107, mitre_tactic_name Inhibit_Response_Function; sid:9100013; rev:1;)
    ```
    Giải thích từng phần:
    - `alert modbus`: báo động, dùng bộ giải mã Modbus của Suricata.
-   - `any any -> $PLC_HOST 502`: từ bất kỳ IP/cổng nào tới PLC cổng 502.
+   - `any any -> $OT_PLC 502`: từ bất kỳ IP/cổng nào tới PLC cổng 502.
+   - `threshold: type limit, track by_both, count 1, seconds 60`: mỗi cặp nguồn–đích báo tối đa 1 lần/phút.
    - `msg`: dòng chữ hiện trong log. Nên bắt đầu bằng `OTSD-OT` cho dễ lọc.
    - `flow:to_server,established`: chỉ xét chiều đi tới PLC, trong kết nối đã mở.
    - `modbus: function 8`: điều kiện chính.
    - `classtype`: loại cảnh báo, quyết định mức nghiêm trọng.
    - `metadata: mitre_technique_id …, mitre_tactic_name …`: **chỗ gắn MITRE**. Tên tactic viết bằng tiếng Anh, thay dấu cách bằng `_`.
    - `sid`, `rev`: mã luật và số lần sửa. Sửa luật thì tăng `rev`.
-4. **Thêm vào file luật vòng 2** `otsa-ot-round2.rules`. Thay biến IP:
+4. **Thêm vào file khuôn** `otsa-ot-round2.rules`. Trong file khuôn **không ghi IP**, chỉ dùng các nhóm địa chỉ:
+   - `$OT_HMI`: máy HMI;
+   - `$OT_PLC`: PLC và thiết bị trường;
+   - `$OT_ENG`: trạm kỹ thuật/quản trị;
+   - `$OT_ALLOWED_SERVERS`: các máy chủ HMI được phép gọi tới.
+5. **Khai IP của nhà máy/lab** một lần: chép `ot-assets.env.example` thành `ot-assets.env` rồi sửa IP.
+6. **Dựng luật cho vòng cần chạy:**
    ```
-   sed -e 's/\$HMI_HOST/<IP HMI>/g' -e 's/\$PLC_HOST/<IP PLC>/g' -e 's/\$ATTACKER_HOST/<IP attacker>/g' -e 's/\$CALDERA_SERVER/<IP laptop>/g' otsa-ot-round2.rules > otsa-ot-round2.local.rules
+   ./render_rules.sh round2     # vòng 2: thay IP, kiểm không còn biến sót, ghi vào otsa-modbus.rules
+   ./render_rules.sh round1     # quay lại vòng 1 (7 luật cũ, bản lưu ở otsa-modbus.round1.rules)
    ```
-5. **Nạp lên OPNsense:** chép file vào thư mục luật của Suricata (script `install_on_opnsense.sh` trong cùng thư mục là mẫu), **kiểm cú pháp** bằng `suricata -T -c /usr/local/etc/suricata/suricata.yaml`, rồi khởi động lại Suricata.
-6. **Thử:** từ HMI gửi một lệnh FC8. Kiểm tra lần lượt:
+   Cả hai lệnh đều ghi vào cùng tên file `otsa-modbus.rules`. Nhờ vậy `install_on_opnsense.sh` nạp được như cũ và hai vòng không bao giờ chạy lẫn nhau: hai bộ trùng SID nên không được nạp cùng lúc.
+7. **Nạp lên OPNsense:** chép thư mục `opnsense/` lên máy OPNsense rồi chạy `sh install_on_opnsense.sh`. Script tự chạy `suricata -T` để **kiểm cú pháp** rồi khởi động lại Suricata.
+8. **Thử:** từ HMI gửi một lệnh FC8. Kiểm tra lần lượt:
    - `eve.json` trên OPNsense có dòng `signature_id: 9100013` và có `metadata`;
    - Wazuh có alert rule 86601;
    - otsd-graph, tab Raw logs, cột MITRE hiện `T0814`.
-7. **Không cần sửa code hay `stage_map.json`.** Backend tự đọc metadata. Chỉ khi muốn ép stage khác với tactic thì mới thêm SID vào `stage_map.json`, mục `suricataSids`.
+9. **Không cần sửa code hay `stage_map.json`.** Backend tự đọc metadata. Chỉ khi muốn ép stage khác với tactic thì mới thêm SID vào `stage_map.json`, mục `suricataSids`.
 
-> Luật SID 9100009–9100012 dùng `detection_filter` / `threshold` để không báo động tràn lan. Ví dụ 9100009 chỉ báo khi một máy mở ≥5 phiên SSH trong 60 giây.
+> Các luật dùng `detection_filter` / `threshold` để không báo động tràn lan. Ví dụ 9100009 chỉ báo khi một máy mở ≥5 phiên SSH trong 60 giây.
 
 ---
 
@@ -294,11 +345,12 @@ Gốc plugin: `/home/hoangvm/Documents/OT/otsd/OTSD-Plugins/otsd-graph/` (trong 
 
 | File | Tác dụng |
 |---|---|
-| `config.json` (+ `config.schema.json`) | Cấu hình chính: tên index Wazuh, danh sách tài sản (IP → tên máy, bậc Purdue), các vùng mạng, conduit được phép, NAT, cửa sổ ghép chuỗi (`gapWindowMin`)… `config.schema.json` kiểm tra file viết đúng khuôn. |
+| `config.json` (+ `config.schema.json`) | Cấu hình chính: tên index Wazuh, danh sách tài sản (IP → tên máy, bậc Purdue), các vùng mạng, conduit được phép, NAT, cửa sổ ghép chuỗi (`gapWindowMin`)… `config.schema.json` kiểm tra file viết đúng khuôn. Khoá mới trong `attackChain`: `internalCidrs`, `externalCidrs` (hướng mạng), `baselineFixedWindow` (khoá baseline đã duyệt), `detectors.scannerAllowCidrs` (máy quét hợp lệ). Xem mục 13. |
 | `config.lab.json` | Cấu hình riêng cho lab (IP lab). |
 | `loader.ts` | Đọc và kiểm tra `config.json`. |
 | **`stage_map.json`** (+ schema, `stage_map_loader.ts`) | **Bảng tra "log nào thuộc giai đoạn nào"**: `rules` (23 rule ID Wazuh), `suricataSids` (SID → stage + kỹ thuật), `tacticToStage` (tactic → stage), bộ lọc nhiễu. |
-| **`kcsm_map.json`** (+ schema, `kcsm_map_loader.ts`) | **Định nghĩa máy trạng thái KCSM**: danh sách trạng thái (TS, AV, … GO), bước chuyển (1.1 … 4.4) kèm tên Việt/Anh, các bảng `preFoothold` và `postFoothold` (tactic → bước chuyển), bản rút gọn NKCSM 6 trạng thái. |
+| **`kcsm_map.json`** (+ schema, `kcsm_map_loader.ts`) | **Định nghĩa máy trạng thái KCSM**: danh sách trạng thái (TS, AV, … GO), bước chuyển (1.1 … 4.4) kèm tên Việt/Anh, các bảng `preFoothold` và `postFoothold` (tactic → bước chuyển), bản rút gọn NKCSM 6 trạng thái, và bảng `directionRules` (bước chuyển nào hợp lệ với hướng mạng nào, dự phòng khi sai hướng). |
+| `site_config.ts` | Cho phép đặt `config.json`, `stage_map.json`, `kcsm_map.json` của từng nhà máy ở thư mục ngoài plugin (biến môi trường `OTSD_GRAPH_CONFIG_DIR`), để nâng cấp plugin không mất cấu hình. |
 | `mitre/attack_catalog.json`, `mitre/attack_ics_bundle.json` | Catalog MITRE chạy offline: tên và tactic của từng kỹ thuật. |
 
 ### 8.4 Các route (API) (`server/routes/`)
@@ -324,10 +376,11 @@ Gốc plugin: `/home/hoangvm/Documents/OT/otsd/OTSD-Plugins/otsd-graph/` (trong 
 |---|---|
 | `attack_chain_service.ts` | **Nhạc trưởng**: lấy alert + archive từ Indexer theo khoảng thời gian, rồi gọi lần lượt normalizer → detectors → correlator → scorer, sau đó cache kết quả. Hàm chính: `queryAttackChains`, `getAttackChainById`, `buildChainsFromDocs`. |
 | **`attack_chain_normalizer.ts`** | Biến log thô của Wazuh thành **sự kiện chuẩn**: xác định nguồn/đích, stage, kỹ thuật MITRE, chi tiết Modbus, lọc nhiễu. **Đọc MITRE từ metadata Suricata** (`suricataMitreMetadata`). |
-| `attack_chain_detectors.ts` | 6 bộ phát hiện tự viết **D1–D6** (xem mục 4, bước 5), dựa trên log tường lửa `pf` và baseline 14 ngày. |
-| `attack_chain_correlator.ts` | Ghép sự kiện thành chuỗi theo máy và thời gian. |
+| `attack_chain_detectors.ts` | 6 bộ phát hiện tự viết **D1–D6** (xem mục 4, bước 5 và mục 13.3), dựa trên log tường lửa `pf` và baseline 14 ngày. Không sinh sự kiện trùng khi Suricata đã báo. |
+| `network_direction.ts` *(mới)* | Gán **hướng mạng** cho sự kiện (inbound / outbound / internal / cross-zone…) để KCSM kiểm tra bước chuyển. |
+| `attack_chain_correlator.ts` | Ghép sự kiện thành chuỗi theo máy và thời gian; chỉnh S1 → S4 khi khám phá xuất phát từ máy đã bị chiếm. |
 | `attack_chain_scorer.ts` | Chấm điểm rủi ro chuỗi (low/medium/high/critical). |
-| **`kill_chain_state_machine.ts`** | Chạy máy trạng thái KCSM: technique → tactic → bước chuyển → trạng thái; chèn bước Pivot 3.1 khi đổi vùng; rút gọn sang NKCSM. Hàm chính `buildKillChain`. |
+| **`kill_chain_state_machine.ts`** | Chạy máy trạng thái KCSM: technique → tactic → bước chuyển → trạng thái; chèn bước Pivot 3.1 khi đổi vùng; **kiểm tra hướng mạng** (`directionAllows`); rút gọn sang NKCSM. Hàm chính `buildKillChain`. |
 | `chain_raw_logs.ts` *(mới)* | Lấy lại **log gốc** của từng sự kiện trong chuỗi (theo `rawDocId`) cho tab Raw logs. |
 | `mitre_catalog.ts` | Đọc catalog MITRE offline, tra tên và tactic của kỹ thuật. |
 | `mitre_bipartite.ts` | Dựng đồ thị hai phía "chuỗi/máy ↔ kỹ thuật" cho tab MITRE. |
@@ -351,9 +404,23 @@ Gốc plugin: `/home/hoangvm/Documents/OT/otsd/OTSD-Plugins/otsd-graph/` (trong 
 | `severity.ts` | Quy đổi mức nghiêm trọng (level Wazuh, severity Suricata) dùng chung. |
 | `request_scope.ts` | Tách cache theo người dùng. |
 
-**Test:** mỗi file `*.test.ts` bên cạnh là kiểm thử tự động. Test của phần mới là `round2_mitre_raw_logs.test.ts`. Dữ liệu mẫu nằm trong `server/__fixtures__/`.
+**Test:** mỗi file `*.test.ts` bên cạnh là kiểm thử tự động. Test của phần mới là `round2_mitre_raw_logs.test.ts` (vòng 2, log thô) và `direction_stage_detectors.test.ts` (hướng mạng, S1–S6, D1–D6). Dữ liệu mẫu nằm trong `server/__fixtures__/`.
 
 ---
+
+### 8.6 Bộ luật Suricata (ngoài plugin)
+
+Thư mục `caldera-ot-spike/step3a-otsa-kit/opnsense/`:
+
+| File | Tác dụng |
+|---|---|
+| `otsa-modbus.rules` | File **đang được nạp** lên OPNsense; do `render_rules.sh` ghi ra. |
+| `otsa-modbus.round1.rules` | Bản lưu bộ luật vòng 1 (7 luật Modbus, chưa gắn MITRE). |
+| `otsa-ot-round2.rules` | **Khuôn** bộ luật vòng 2 (12 luật, gắn MITRE, dùng biến `$OT_*`). |
+| `ot-assets.env.example` | Mẫu khai IP: HMI, PLC, trạm kỹ thuật, máy chủ được phép. Chép thành `ot-assets.env`. |
+| `render_rules.sh` | `round1` / `round2`: dựng luật, thay IP, kiểm không còn biến sót. |
+| `install_on_opnsense.sh` | Chạy trên OPNsense: chép luật, kiểm cú pháp (`suricata -T`), khởi động lại Suricata, kiểm agent Wazuh. |
+| `otsa-ot.yaml` | Tinh chỉnh Suricata (stream, bộ nhớ) cho traffic OT. |
 
 ## 9. Bản đồ file: frontend
 
@@ -454,5 +521,112 @@ Lấy danh sách ability Caldera đã chạy, mỗi ability có mã kỹ thuật
 - Lab Raspberry Pi mới: OPNsense nằm giữa thật, nên các bước Modbus sẽ đến từ log thật.
 - Tab **Raw logs** dùng để chứng minh: mỗi bước trên sơ đồ đều có log gốc đi kèm. Riêng các bước "inferred" (suy ra) và "Pivot" là do thuật toán thêm vào, không có log riêng.
 
+**"KCSM 13 / NKCSM 6 có đúng bài báo không?"**
+Số trạng thái và 4 pha đúng theo Wilkens et al. 2021 (bài báo nói rõ NKCSM rút từ 13 xuống 6 trạng thái). Khác bài báo ở cách gán alert vào bước chuyển: bài báo dùng hướng mạng, OTSD dùng tactic MITRE rồi **kiểm tra lại bằng hướng mạng** như bài báo. Chi tiết ở mục 13.1.
+
+**"Sao cần cả S1–S6 lẫn KCSM?"**
+S1–S6 là thang thô để **lọc và chấm điểm** danh sách chuỗi (nhanh, chạy cho mọi chuỗi). KCSM là mô hình hành vi chi tiết, chỉ dựng khi mở một chuỗi. Mỗi S tương ứng một pha KCSM (bảng ở mục 13.2).
+
 **"D1–D6 và 7 luật là của ai?"**
 Đều là **tự viết** trong dự án. 7 luật Modbus (nay thêm 5 luật vòng 2) nằm trong `caldera-ot-spike/step3a-otsa-kit/opnsense/`. D1–D6 nằm trong `server/services/attack_chain_detectors.ts`. Bộ luật chuẩn của OISF Suricata (`modbus-events.rules`) chỉ bắt **lỗi giao thức**, không bắt từng mã chức năng, nên phải tự viết.
+
+---
+
+## 13. KCSM/NKCSM so với bài báo, S1–S6 và D1–D6: đánh giá và cải tiến (16/12/2026)
+
+### 13.1 KCSM 13 trạng thái và NKCSM 6 trạng thái có đúng bài báo không?
+
+Bài báo gốc: Wilkens, Ortmann, Haas, Vallentin, Fischer, *"Multi-Stage Attack Detection via Kill Chain State Machines"*, CYSARM@CCS 2021 ([arXiv 2103.14628](https://arxiv.org/abs/2103.14628)).
+
+**Đúng theo bài báo:**
+- KCSM đầy đủ có **13 trạng thái**. NKCSM là bản rút gọn của chính bài báo, chỉ giữ các bước thấy được từ mạng, **từ 13 xuống 6 trạng thái**.
+- **4 pha**: Outside of target organization, General target infection, New network zone breaching, Campaign goals.
+- **Cách đánh số bước chuyển**: 1.1 Reconnaissance, 2.3 Exploitation, 2.4 Lateral Movement, 3.1 Pivot, 3.2 Discovery, 4.1 Collect, 4.3 Manipulate, 4.4 Exfiltration…, và mũi tên quay ngược Goal → Infected.
+- KCSM bắt nguồn từ Unified Kill Chain (Pols 2017).
+
+**Cần tự đối chiếu:** tên đầy đủ của 13 trạng thái nằm trong Hình 2 của bài báo. Hãy mở Hình 2(a), 2(b) so với `kcsm_map.json` trước khi bảo vệ.
+
+**OTSD khác bài báo ở đâu (phải nói rõ là mở rộng của mình):**
+
+| | Bài báo | OTSD |
+|---|---|---|
+| Gán alert vào bước chuyển | Theo **hướng mạng** giữa các vùng (Bảng 1: vào → trinh sát/delivery; ra → delivery lần 2, C&C, exfiltration; nội bộ → lateral…) | Theo **tactic MITRE** (`preFoothold`/`postFoothold`), rồi **kiểm tra lại bằng hướng mạng** (`directionRules`, mới) |
+| NKCSM giữ những bước nào | Bỏ các bước chỉ thấy trên máy, kể cả 4.1 Collection và 4.3 Manipulation | Giữ 4.1/4.3, vì ở mạng OT Suricata đọc được lệnh Modbus đọc/ghi. Đây là luận điểm "mở rộng NKCSM cho OT" |
+| Bước 2.8 | Không có | Thêm cho tác động lên máy IT, chưa chạm quy trình |
+| Pivot 3.1 | Đổi vùng mạng | Đổi phân vùng (zone CIDR, mặc định /24); không tính khi đích ở ngoài nhà máy |
+| Dữ liệu đánh giá | Mạng IT (CSE-CIC-IDS2018) | Mạng OT, Modbus, Caldera |
+
+**Bảng kiểm tra hướng mạng hiện tại** (`directionRules` trong `kcsm_map.json`, sửa được cho từng nhà máy):
+
+| Bước chuyển | Hướng hợp lệ | Sai hướng thì |
+|---|---|---|
+| 1.1 Reconnaissance | inbound, internal, cross-zone, external | đánh dấu (máy nội bộ quét ra Internet không phải trinh sát mục tiêu) |
+| 2.4 Lateral Movement | internal, cross-zone | đổi sang **2.1 Delivery** (từ ngoài vào là xâm nhập mới) |
+| 2.5 C&C | inbound, outbound, cross-zone, external | đánh dấu (C&C trong cùng vùng là bất thường) |
+| 3.2 Discovery | internal, cross-zone | đổi sang **1.1 Reconnaissance** (quét từ ngoài vào) |
+| 4.1 Collection | internal, cross-zone | đánh dấu |
+| 4.4 Exfiltration | outbound, external | đổi sang **4.1 Collection** (chỉ gom dữ liệu trong nội bộ) |
+
+Sự kiện `local` (log trên một máy) và `unknown` không bị kiểm tra: thiếu bằng chứng thì không bác tactic. Với lab hiện tại, kết quả thử trên dữ liệu thật: 4 bước được kiểm tra, 0 bị đổi. Sơ đồ không đổi vì luật vòng 2 đã gắn MITRE hợp lý. Lợi ích thấy rõ khi nhà máy có nhiều luật do nhiều người viết.
+
+**Câu bảo vệ gợi ý:** *"Bọn em giữ nguyên cấu trúc 13/6 trạng thái của Wilkens et al. Bọn em gán bằng tactic MITRE để biết kẻ tấn công **làm gì**, rồi dùng hướng mạng như Bảng 1 của bài để kiểm tra bước đó có **hợp lý về đường đi** không. Ngoài ra bọn em mở rộng NKCSM cho OT bằng cách giữ 4.1/4.3, vì Modbus nhìn thấy được trên mạng."*
+
+### 13.2 S1–S6
+
+S1–S6 là cách chia giai đoạn **riêng của dự án** (gần với ICS Cyber Kill Chain), không có trong bài báo. Vai trò: lọc danh sách chuỗi (`minStages`) và chấm điểm rủi ro. KCSM mới là mô hình hành vi chi tiết.
+
+**Tương ứng với pha KCSM:**
+
+| S | Tên | Tương ứng KCSM |
+|---|---|---|
+| S1 | Reconnaissance | Pha 1: 1.1, 1.2 |
+| S2 | Initial access | Pha 2: 2.1–2.3 |
+| S3 | Foothold & evasion | Pha 2 sau khi vào: 2.5 C&C, 2.6, 2.7, 3.3–3.5, 2.8 |
+| S4 | Lateral movement & internal discovery | Pha 3: 2.4, 3.1 Pivot, 3.2 Discovery sau foothold |
+| S5 | OT control & collection | Pha 4: 4.1, 4.4 |
+| S6 | OT impact | Pha 4: 4.3 |
+
+**Đã sửa:**
+1. **C&C từ S5 sang S3.** C&C là để giữ chỗ đứng (foothold), không phải điều khiển quy trình OT.
+2. **Chỉnh theo ngữ cảnh** (correlator): khám phá (S1) xuất phát từ máy đã bị chiếm → **S4**. Trước đây luôn ra S1 dù đã ở trong mạng; KCSM thì phân biệt trước/sau foothold, nên hai mô hình lệch nhau. Giờ S có `stageSource` (rule / tactic / group / detector / context) để biết S lấy từ đâu.
+3. **Bổ sung tactic còn thiếu** trong `tacticToStage`: `evasion` (ICS) và `resource development`. Có test kiểm tra mọi tactic dùng trong KCSM đều có S, để không sự kiện nào rơi khỏi chuỗi.
+4. Đổi tên S4 thành "Lateral movement & internal discovery" cho đúng nội dung.
+
+**Còn hạn chế:** tactic `impact` của IT (ví dụ mã hoá file trên máy văn phòng) vẫn ra S6 "OT impact". KCSM đã tách được (2.8 so với 4.3) nhờ quy tắc thiết bị trường, nhưng S thì chưa.
+
+### 13.3 D1–D6
+
+D1–D6 đều **tự viết**, là các kiểu phát hiện phổ biến của IDS cho OT.
+
+| D | Phát hiện | Nguồn | Ngưỡng mặc định (`config.json` → `attackChain.detectors`) |
+|---|---|---|---|
+| D1 | Quét dọc: một nguồn, nhiều cổng của một máy | log `pf` | ≥ 20 cổng / 5 phút |
+| D2 | Quét ngang: một nguồn, nhiều máy (ngoài baseline) | log `pf` | ≥ 10 máy / 5 phút |
+| D3 | Dò mật khẩu, sai nhiều lần rồi đúng | alert đăng nhập (S2) + alert Suricata T1110 | ≥ 3 lần sai / 2 phút |
+| D4 | Kết nối mới tới cổng OT, hoặc bị tường lửa chặn | log `pf` + baseline | so với baseline 14 ngày |
+| D5 | Lệnh ghi Modbus ngoài conduit được phép | alert Modbus | `allowedConduits` (hoặc HMI/baseline) |
+| D6 | Đi xuyên vùng ngoài conduit | alert + log `pf` | `allowedConduits` + baseline |
+
+**Đã sửa:**
+1. **Không báo trùng với Suricata.** Khi bật luật quét 9100008 ở vòng 2, một đợt quét từng ra **hai** sự kiện (alert Suricata + D1), làm chuỗi bị đếm hai lần. Giờ D1/D2 tra xem Suricata đã báo quét từ cùng nguồn trong cùng cửa sổ chưa. D4 (bị chặn) còn phải cùng máy đích. Nếu có thì chỉ đánh dấu `corroboratedBy: ['D1']` trên alert, không sinh sự kiện mới. Điểm rủi ro cộng `multi_sensor` +1, vì hai nguồn độc lập cùng thấy thì đáng tin hơn.
+2. **D3 dùng được cho máy không có agent.** HMI ở lab Pi không có agent Wazuh nên không có log đăng nhập. Giờ alert Suricata dò mật khẩu (kỹ thuật T1110, luật 9100009) được tính là bằng chứng dò mật khẩu. Một alert là đủ, vì luật Suricata đã tự áp ngưỡng.
+3. **Danh sách máy quét hợp lệ** `detectors.scannerAllowCidrs`. Nhà máy thật có máy quét lỗ hổng và công cụ kiểm kê tài sản OT chạy định kỳ. Không có danh sách này, D1/D2/D4 báo động giả liên tục.
+4. **Khoá baseline đã duyệt** `baselineFixedWindow: { from, to }`. Baseline trượt 14 ngày có thể bị "đầu độc": kẻ tấn công nằm vùng đủ lâu thì hành vi của nó thành "bình thường". Sau khi duyệt hành vi bình thường (ví dụ giai đoạn nghiệm thu), khoá baseline vào khoảng đó.
+5. **Cảnh báo baseline trống** trên màn hình (khi `baselineTuples = 0`): lúc mới cài, D4/D6 sẽ coi mọi kết nối OT là mới.
+
+**Còn hạn chế:**
+- Ngưỡng vẫn cố định, mỗi nhà máy phải chỉnh tay.
+- Chưa đo **tỉ lệ phát hiện đúng / báo nhầm** cho từng D. Nên chạy Caldera trong lab có ghi nhãn để lấy số liệu; có số này thì bảo vệ chắc hơn nhiều.
+
+### 13.4 Kiểm tra sau đợt cải tiến
+
+- Jest: 241 test qua, 1 bỏ qua. Có thêm 20 test trong `direction_stage_detectors.test.ts`.
+- eslint sạch trên các file đã sửa; tsc không lỗi ở server/common.
+- API thật (dữ liệu lab): chuỗi `c-20261212-0159-…` vẫn đi `1.1 → 1.2 → 2.1 → 2.3 → 2.6 → 3.2 → 4.1 → 4.3`, trạng thái cuối GO; 4 bước được kiểm tra hướng, đều khớp.
+- **Chưa kiểm tra:** giao diện mới (huy hiệu hướng, callout baseline) chưa xem trực tiếp trên trình duyệt; chưa chạy ở lab Pi.
+
+Nguồn:
+- [arXiv 2103.14628 – Multi-Stage Attack Detection via Kill Chain State Machines](https://arxiv.org/abs/2103.14628)
+- [Bản HTML trên arXiv](https://arxiv.org/html/2103.14628v1)
+- [dblp – CYSARM@CCS 2021](https://dblp.uni-trier.de/rec/conf/ccs/WilkensOHV021.html)
+- [Luận án Florian Wilkens](https://ediss.sub.uni-hamburg.de/bitstream/ediss/10398/2/Dissertation_Florian-Wilkens.pdf)
